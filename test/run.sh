@@ -48,9 +48,11 @@ awk -v a="$lat_a" -v b="$lat_b" 'BEGIN { exit !(b > a) }' \
     || fail "expected latency of b ($lat_b) > a ($lat_a)"
 
 # 4. down peer: clients never see an error, every answer comes from the live peer
-bad=$(for i in $(seq 1 20); do
-          curl -s -w ' %{http_code}\n' http://127.0.0.1:19010/
-      done | awk '$1 != "a" || $2 != 200 { n++ } END { print n + 0 }')
+bad=0
+for i in $(seq 1 20); do
+    r=$(curl -s -w '%{http_code}' http://127.0.0.1:19010/)
+    [ "$r" = $'a\n200' ] || bad=$((bad + 1))
+done
 echo "down peer: bad responses=$bad"
 [ "$bad" = "0" ] || fail "$bad of 20 requests failed or came from the wrong peer"
 
