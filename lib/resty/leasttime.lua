@@ -1,14 +1,23 @@
 local balancer = require "ngx.balancer"
 
 local ngx = ngx
+local now = ngx.now
 local type = type
+local ipairs = ipairs
+local tonumber = tonumber
 local setmetatable = setmetatable
+local gmatch = string.gmatch
+local max = math.max
 
-local _M = { _VERSION = "0.1.0" }
+local _M = { _VERSION = "0.2.0" }
 local mt = { __index = _M }
 
--- opts.dict:  name of a lua_shared_dict
--- opts.peers: array of { host = "127.0.0.1", port = 8080, weight = 1 }
+-- opts.dict:      name of a lua_shared_dict
+-- opts.peers:     array of { host = "127.0.0.1", port = 8080, weight = 1 }
+-- opts.mode:      "header" (time to first response header, default)
+--                 or "last_byte" (time to the full response)
+-- opts.alpha:     EWMA smoothing factor, 0 < alpha <= 1 (default 0.3)
+-- opts.half_life: seconds for an old sample to lose half its weight (default 10)
 function _M.new(opts)
     if type(opts) ~= "table" then
         return nil, "opts must be a table"
@@ -24,32 +33,136 @@ function _M.new(opts)
         return nil, "shared dict not found: " .. (opts.dict or "leasttime")
     end
 
+    local mode = opts.mode or "header"
+    if mode ~= "header" and mode ~= "last_byte" then
+        return nil, "mode must be \"header\" or \"last_byte\""
+    end
+
+    local alpha = opts.alpha or 0.3
+    if type(alpha) ~= "number" or alpha <= 0 or alpha > 1 then
+        return nil, "alpha must be in (0, 1]"
+    end
+
+    local half_life = opts.half_life or 10
+    if type(half_life) ~= "number" or half_life <= 0 then
+        return nil, "half_life must be a positive number"
+    end
+
     local list = {}
     for i, p in ipairs(peers) do
         if type(p.host) ~= "string" or type(p.port) ~= "number" then
             return nil, "peer " .. i .. " needs host (string) and port (number)"
         end
+        local weight = p.weight or 1
+        if type(weight) ~= "number" or weight <= 0 then
+            return nil, "peer " .. i .. " weight must be a positive number"
+        end
         list[i] = {
             host = p.host,
             port = p.port,
-            weight = p.weight or 1,
+            weight = weight,
             name = p.host .. ":" .. p.port,
         }
     end
 
-    return setmetatable({ dict = dict, peers = list }, mt)
+    return setmetatable({
+        dict = dict,
+        peers = list,
+        mode = mode,
+        alpha = alpha,
+        half_life = half_life,
+    }, mt)
 end
 
--- phase 1 pick: plain round robin, shared across workers
+-- $upstream_*_time can hold several values after retries ("0.001, 0.200"
+-- or "0.001 : 0.200"). The last one belongs to the peer that answered.
+local function last_number(s)
+    local last
+    for tok in gmatch(s, "[^,:%s]+") do
+        last = tok
+    end
+    return last and tonumber(last)
+end
+
+-- in-flight counter ---------------------------------------------------------
+
+function _M:inflight(peer)
+    return self.dict:get("c:" .. peer.name) or 0
+end
+
+function _M:acquire(peer)
+    self.dict:incr("c:" .. peer.name, 1, 0)
+end
+
+function _M:release(peer)
+    local key = "c:" .. peer.name
+    local n = self.dict:incr(key, -1, 0)
+    if n and n < 0 then
+        self.dict:set(key, 0)
+    end
+end
+
+-- latency (EWMA with age decay) ---------------------------------------------
+
+-- nil means the peer has no sample yet
+function _M:latency(peer)
+    local d = self.dict
+    local e = d:get("e:" .. peer.name)
+    if not e then
+        return nil
+    end
+    local t = d:get("t:" .. peer.name) or now()
+    local age = max(0, now() - t)
+    return e * 0.5 ^ (age / self.half_life)
+end
+
+function _M:record(peer, seconds)
+    local old = self:latency(peer)
+    local new = old and (old + self.alpha * (seconds - old)) or seconds
+    self.dict:set("e:" .. peer.name, new)
+    self.dict:set("t:" .. peer.name, now())
+end
+
+-- selection -----------------------------------------------------------------
+
+-- score = latency * (in-flight + 1) / weight, lowest wins.
+-- An unmeasured peer counts as latency 0, so it gets probed first.
+-- The scan starts at a rotating index, so ties spread across peers.
 function _M:pick()
-    local n, err = self.dict:incr("rr", 1, 0)
-    if not n then
+    local peers = self.peers
+    local n = #peers
+
+    local start, err = self.dict:incr("rr", 1, 0)
+    if not start then
         return nil, err
     end
-    return self.peers[(n - 1) % #self.peers + 1]
+
+    local best, best_score
+    for i = 0, n - 1 do
+        local p = peers[(start + i) % n + 1]
+        local lat = self:latency(p) or 0
+        local score = lat * (self:inflight(p) + 1) / p.weight
+        if not best_score or score < best_score then
+            best, best_score = p, score
+        end
+    end
+
+    return best
 end
 
+-- phases --------------------------------------------------------------------
+
+-- balancer_by_lua
 function _M:balance()
+    local ctx = ngx.ctx
+
+    -- called again for the same request means a retry: free the old peer
+    local prev = ctx.leasttime_peer
+    if prev then
+        self:release(prev)
+        ctx.leasttime_peer = nil
+    end
+
     local peer, err = self:pick()
     if not peer then
         ngx.log(ngx.ERR, "leasttime: pick failed: ", err)
@@ -61,6 +174,44 @@ function _M:balance()
         ngx.log(ngx.ERR, "leasttime: set_current_peer failed: ", serr)
         return ngx.exit(500)
     end
+
+    self:acquire(peer)
+    ctx.leasttime_peer = peer
+end
+
+-- log_by_lua
+function _M:log()
+    local ctx = ngx.ctx
+    local peer = ctx.leasttime_peer
+    if not peer then
+        return
+    end
+    ctx.leasttime_peer = nil
+
+    self:release(peer)
+
+    local raw = (self.mode == "last_byte")
+        and ngx.var.upstream_response_time
+        or ngx.var.upstream_header_time
+
+    -- "-" (failed attempt) parses to nil and is skipped
+    local sec = raw and last_number(raw)
+    if sec then
+        self:record(peer, sec)
+    end
+end
+
+-- for tests and debugging
+function _M:stats()
+    local out = {}
+    for i, p in ipairs(self.peers) do
+        out[i] = {
+            name = p.name,
+            latency = self:latency(p),
+            inflight = self:inflight(p),
+        }
+    end
+    return out
 end
 
 return _M
