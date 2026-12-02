@@ -106,4 +106,4 @@ Needs `openresty` and `curl`. To run inside a container:
 
 ## License
 
-MIT
+BSD 2-Clause. See [LICENSE](LICENSE).
